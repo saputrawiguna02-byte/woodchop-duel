@@ -71,6 +71,10 @@
     let gameState = null;
     let bannerText = "";
 
+    // Penanda animasi tebasan kapak tiap tim
+    const chopAnim = { blue: 0, red: 0 };
+    const lastScores = { blue: 0, red: 0 };
+
     const canvas = document.getElementById('gameCanvas');
     const ctx = canvas.getContext('2d');
 
@@ -106,17 +110,25 @@
       document.getElementById('lobby').style.display = 'none';
       document.getElementById('gameArea').style.display = 'block';
       document.getElementById('roomInfo').innerText = `Room: ${code} (Kamu: ${team === 'blue' ? 'Tim Biru' : 'Tim Merah'})`;
-      draw();
     });
 
     socket.on('updateState', (room) => {
+      // Picu animasi ayunan kapak jika skor bertambah
+      if (room.players.blue && room.players.blue.score > lastScores.blue) {
+        chopAnim.blue = Date.now() + 130;
+      }
+      if (room.players.red && room.players.red.score > lastScores.red) {
+        chopAnim.red = Date.now() + 130;
+      }
+      lastScores.blue = room.players.blue ? room.players.blue.score : 0;
+      lastScores.red = room.players.red ? room.players.red.score : 0;
+
       gameState = room;
       if (room.status === 'playing') {
         bannerText = "";
         document.getElementById('readyBtn').style.display = 'none';
       }
       document.getElementById('roundInfo').innerText = `Ronde ${room.round} | Skor Ronde: Biru ${room.players.blue?.wins || 0} - ${room.players.red?.wins || 0} Merah`;
-      draw();
     });
 
     socket.on('timerTick', (sec) => {
@@ -128,14 +140,12 @@
     socket.on('roundBreak', ({ room }) => {
       gameState = room;
       bannerText = "lanjut ke babak selanjutnya)";
-      draw();
     });
 
     socket.on('matchEnded', ({ winner, room }) => {
       gameState = room;
       bannerText = (winner === myTeam) ? "Winner, Ayo main lagi" : "Lose, coba lagi";
       document.getElementById('backBtn').style.display = 'inline-block';
-      draw();
     });
 
     socket.on('opponentLeft', () => {
@@ -161,6 +171,13 @@
       socket.emit('chop', { code: roomCode, team: myTeam, side });
     });
 
+    // Loop Render Halus (60 FPS) untuk Animasi Kapak & Stun
+    function gameLoop() {
+      draw();
+      requestAnimationFrame(gameLoop);
+    }
+    requestAnimationFrame(gameLoop);
+
     function draw() {
       if (!gameState) return;
 
@@ -179,8 +196,8 @@
       ctx.fillRect(446, 0, 8, 540);
 
       // Gambar Arena Biru (Kiri) & Merah (Kanan)
-      drawPlayerArena(gameState.players.blue, 225, '#2563eb', 'TIM BIRU');
-      drawPlayerArena(gameState.players.red, 675, '#dc2626', 'TIM MERAH');
+      drawPlayerArena(gameState.players.blue, 'blue', 225, '#2563eb', '#1d4ed8', 'TIM BIRU');
+      drawPlayerArena(gameState.players.red, 'red', 675, '#dc2626', '#991b1b', 'TIM MERAH');
 
       // Teks Status Jeda / Hasil Akhir
       if (bannerText) {
@@ -193,7 +210,7 @@
       }
     }
 
-    function drawPlayerArena(player, centerX, teamColor, label) {
+    function drawPlayerArena(player, teamKey, centerX, shirtColor, darkShirtColor, label) {
       ctx.textAlign = 'center';
       if (!player) {
         ctx.fillStyle = '#0f172a';
@@ -220,37 +237,172 @@
 
       for (let i = 0; i < 8; i++) {
         const y = baseY - (i + 1) * segH;
-        // Batang kayu
+        // Batang kayu + garis serat kayu
         ctx.fillStyle = (i % 2 === 0) ? '#78350f' : '#92400e';
         ctx.fillRect(centerX - trunkW / 2, y, trunkW, segH);
 
-        // Ranting (1 = Kiri, 2 = Kanan)
+        ctx.fillStyle = '#451a03';
+        ctx.fillRect(centerX - 15, y + 10, 4, segH - 20);
+        ctx.fillRect(centerX + 12, y + 15, 4, segH - 25);
+
+        // Ranting (1 = Kiri, 2 = Kanan) + daun hijau
         const branch = player.tree[i];
-        ctx.fillStyle = '#15803d';
         if (branch === 1) {
-          ctx.fillRect(centerX - trunkW / 2 - 75, y + 15, 75, 22);
+          ctx.fillStyle = '#78350f';
+          ctx.fillRect(centerX - trunkW / 2 - 65, y + 20, 65, 14);
+          ctx.fillStyle = '#15803d';
+          ctx.beginPath();
+          ctx.roundRect(centerX - trunkW / 2 - 80, y + 10, 60, 26, 10);
+          ctx.fill();
         } else if (branch === 2) {
-          ctx.fillRect(centerX + trunkW / 2, y + 15, 75, 22);
+          ctx.fillStyle = '#78350f';
+          ctx.fillRect(centerX + trunkW / 2, y + 20, 65, 14);
+          ctx.fillStyle = '#15803d';
+          ctx.beginPath();
+          ctx.roundRect(centerX + trunkW / 2 + 20, y + 10, 60, 26, 10);
+          ctx.fill();
         }
       }
 
-      // Tanah
+      // Tanah Rumput
       ctx.fillStyle = '#3f6212';
       ctx.fillRect(centerX - 180, baseY, 360, 20);
 
-      // Karakter Penebang
-      const charX = (player.side === 'left') ? centerX - 75 : centerX + 75;
+      // Gambar Karakter Penebang Kayu + Kapak
+      const charX = (player.side === 'left') ? centerX - 80 : centerX + 80;
+      const facing = (player.side === 'left') ? 1 : -1; // Selalu menghadap ke pohon
       const isStunned = Date.now() < player.stunUntil;
+      const isChopping = Date.now() < chopAnim[teamKey];
 
-      ctx.fillStyle = isStunned ? '#94a3b8' : teamColor;
-      ctx.fillRect(charX - 20, baseY - 60, 40, 60);
+      drawLumberjack(charX, baseY, facing, shirtColor, darkShirtColor, isStunned, isChopping);
+    }
 
+    function drawLumberjack(x, baseY, facing, shirtColor, darkShirtColor, isStunned, isChopping) {
+      ctx.save();
+      ctx.translate(x, baseY);
+      ctx.scale(facing, 1); // Balik arah otomatis jika pindah sisi
+
+      const mainCloth = isStunned ? '#94a3b8' : shirtColor;
+      const subCloth = isStunned ? '#64748b' : darkShirtColor;
+
+      // 1. Kaki & Sepatu Boots
+      ctx.fillStyle = '#1e293b'; // Celana gelap
+      ctx.fillRect(-12, -26, 10, 20);
+      ctx.fillRect(2, -26, 10, 20);
+      ctx.fillStyle = '#451a03'; // Sepatu boots coklat
+      ctx.fillRect(-13, -7, 13, 7);
+      ctx.fillRect(2, -7, 14, 7);
+
+      // 2. Badan / Baju Penebang
+      ctx.fillStyle = mainCloth;
+      ctx.beginPath();
+      ctx.roundRect(-15, -56, 30, 32, 6);
+      ctx.fill();
+
+      // Sabuk & Garis Baju
+      ctx.fillStyle = subCloth;
+      ctx.fillRect(-15, -42, 30, 6);
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(-15, -28, 30, 4);
+      ctx.fillStyle = '#facc15'; // Gesper sabuk emas
+      ctx.fillRect(4, -29, 6, 6);
+
+      // 3. Kepala & Wajah
+      ctx.fillStyle = isStunned ? '#cbd5e1' : '#fed7aa'; // Warna kulit
+      ctx.beginPath();
+      ctx.arc(0, -69, 14, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Jenggot Penebang
+      ctx.fillStyle = '#451a03';
+      ctx.beginPath();
+      ctx.arc(2, -66, 12, 0.1 * Math.PI, 0.85 * Math.PI);
+      ctx.fill();
+
+      // Mata (menghadap ke depan/pohon)
+      ctx.fillStyle = '#0f172a';
       if (isStunned) {
-        ctx.fillStyle = '#ef4444';
-        ctx.font = 'bold 16px Segoe UI';
-        ctx.fillText('STUN 2s!', charX, baseY - 70);
-        setTimeout(draw, 250); // Refresh tampilan saat stun selesai
+        // Mata silang (X) saat pusing
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = '#0f172a';
+        ctx.beginPath();
+        ctx.moveTo(4, -74); ctx.lineTo(9, -69);
+        ctx.moveTo(9, -74); ctx.lineTo(4, -69);
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.arc(7, -71, 2.3, 0, Math.PI * 2);
+        ctx.fill();
       }
+
+      // 4. Topi Kupluk (Beanie)
+      ctx.fillStyle = mainCloth;
+      ctx.beginPath();
+      ctx.arc(0, -73, 14.5, Math.PI, 0);
+      ctx.fill();
+      ctx.fillStyle = subCloth;
+      ctx.fillRect(-15, -75, 30, 5);
+
+      // 5. Lengan & Kapak (Berputar saat menebang!)
+      ctx.save();
+      ctx.translate(2, -46); // Titik bahu
+      // Sudut ayunan: -0.7 rad (siap di atas), +0.65 rad (menebas ke batang pohon)
+      const swingAngle = isChopping ? 0.65 : -0.65;
+      ctx.rotate(swingAngle);
+
+      // Gagang Kapak Kayu
+      ctx.fillStyle = '#b45309';
+      ctx.fillRect(0, -3, 44, 6);
+
+      // Kepala Kapak Besi Tajam
+      ctx.fillStyle = '#cbd5e1';
+      ctx.beginPath();
+      ctx.moveTo(32, -3);
+      ctx.lineTo(46, -15);
+      ctx.quadraticCurveTo(51, 0, 46, 15);
+      ctx.lineTo(32, 3);
+      ctx.closePath();
+      ctx.fill();
+
+      // Kilau tajam ujung kapak
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(45, -13);
+      ctx.quadraticCurveTo(50, 0, 45, 13);
+      ctx.stroke();
+
+      // Lengan Baju & Tangan memegang gagang
+      ctx.fillStyle = subCloth;
+      ctx.beginPath();
+      ctx.roundRect(-4, -5, 18, 10, 4);
+      ctx.fill();
+      ctx.fillStyle = isStunned ? '#cbd5e1' : '#fed7aa';
+      ctx.beginPath();
+      ctx.arc(14, 0, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.restore();
+
+      // 6. Serpihan Kayu Terbang saat menebas
+      if (isChopping && !isStunned) {
+        ctx.fillStyle = '#fde047';
+        ctx.fillRect(36, -55, 7, 5);
+        ctx.fillRect(42, -35, 6, 6);
+        ctx.fillStyle = '#92400e';
+        ctx.fillRect(32, -25, 8, 5);
+      }
+
+      // 7. Efek Teks & Bintang Pusing saat Kena Stun
+      if (isStunned) {
+        ctx.scale(facing, 1); // Kembalikan arah teks agar tidak terbalik
+        ctx.fillStyle = '#ef4444';
+        ctx.font = 'bold 15px Segoe UI';
+        ctx.textAlign = 'center';
+        ctx.fillText('💫 STUN 2s!', 0, -95);
+      }
+
+      ctx.restore();
     }
   </script>
 </body>
