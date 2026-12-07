@@ -2,21 +2,28 @@ const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
 const path = require('path');
+// Tambahan library DynamoDB
+const { DynamoDBClient } = require('@aws-sdk/client-dynamodb');
+const { DynamoDBDocumentClient, GetCommand, PutCommand, UpdateCommand } = require('@aws-sdk/lib-dynamodb');
 
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server);
 
+// Koneksi ke DynamoDB (Region us-east-1 bawaan Learner Lab)
+const ddbClient = new DynamoDBClient({ region: 'us-east-1' });
+const docClient = DynamoDBDocumentClient.from(ddbClient);
+const TABLE_NAME = 'WoodchopAccounts';
+
 app.use(express.static(path.join(__dirname, 'public')));
 
 const rooms = {};
 
-// Generator Pohon: 0 = AMAN, 1 = RANTING_KIRI, 2 = RANTING_KANAN
 function generateTree(length = 150) {
-  const tree = [0, 0]; // 2 segmen awal pasti aman
+  const tree = [0, 0];
   for (let i = 2; i < length; i++) {
     if (tree[i - 1] !== 0) {
-      tree.push(0); // Wajib aman setelah ranting agar tidak mustahil dihindari
+      tree.push(0);
     } else {
       const rand = Math.random();
       if (rand < 0.35) tree.push(1);
@@ -36,16 +43,52 @@ function generateRoomCode() {
 }
 
 io.on('connection', (socket) => {
-  socket.on('createRoom', (nickname) => {
+  // 1. Cek atau Buat Akun berdasarkan Device ID
+  socket.on('checkAccount', async (deviceId) => {
+    try {
+      const res = await docClient.send(new GetCommand({
+        TableName: TABLE_NAME,
+        Key: { deviceId }
+      }));
+      socket.emit('accountStatus', res.Item || null);
+    } catch (err) {
+      console.error('Error DynamoDB Get:', err);
+      socket.emit('accountStatus', null);
+    }
+  });
+
+  socket.on('registerAccount', async ({ deviceId, nickname }) => {
+    const cleanName = nickname.trim().slice(0, 20) || 'Pemain';
+    const newAccount = {
+      deviceId,
+      nickname: cleanName,
+      wins: 0,
+      losses: 0,
+      createdAt: new Date().toISOString()
+    };
+    try {
+      await docClient.send(new PutCommand({
+        TableName: TABLE_NAME,
+        Item: newAccount,
+        ConditionExpression: 'attribute_not_exists(deviceId)' // Mencegah 1 device bikin 2 akun
+      }));
+      socket.emit('accountStatus', newAccount);
+    } catch (err) {
+      socket.emit('errorMsg', 'Perangkat ini sudah memiliki akun!');
+    }
+  });
+
+  // 2. Buat & Join Room (menyimpan deviceId pemain)
+  socket.on('createRoom', ({ nickname, deviceId }) => {
     const code = generateRoomCode();
     rooms[code] = {
       code,
       round: 1,
-      status: 'waiting', // waiting, playing, break, finished
-      timer: 180, // 3 menit per ronde
+      status: 'waiting',
+      timer: 180,
       interval: null,
       players: {
-        blue: { id: socket.id, name: nickname.slice(0, 20) || 'Biru', ready: false, score: 0, wins: 0, side: 'left', stunUntil: 0, tree: [] },
+        blue: { id: socket.id, deviceId, name: nickname.slice(0, 20), ready: false, score: 0, wins: 0, side: 'left', stunUntil: 0, tree: [] },
         red: null
       }
     };
@@ -53,7 +96,7 @@ io.on('connection', (socket) => {
     socket.emit('roomJoined', { code, team: 'blue', room: sanitizeRoom(rooms[code]) });
   });
 
-  socket.on('joinRoom', ({ code, nickname }) => {
+  socket.on('joinRoom', ({ code, nickname, deviceId }) => {
     const room = rooms[code];
     if (!room) return socket.emit('errorMsg', 'Kode room tidak ditemukan!');
     if (room.players.red) return socket.emit('errorMsg', 'Room sudah penuh!');
@@ -61,7 +104,8 @@ io.on('connection', (socket) => {
 
     room.players.red = {
       id: socket.id,
-      name: nickname.slice(0, 20) || 'Merah',
+      deviceId,
+      name: nickname.slice(0, 20),
       ready: false,
       score: 0,
       wins: 0,
@@ -93,27 +137,22 @@ io.on('connection', (socket) => {
     if (!player || player.id !== socket.id) return;
 
     const now = Date.now();
-    if (now < player.stunUntil) return; // Masih kena stun
+    if (now < player.stunUntil) return;
 
     player.side = side;
-
-    // Cek ranting yang turun menimpa pemain (segmen indeks 1 akan turun ke indeks 0)
     const incomingBranch = player.tree[1];
     if ((side === 'left' && incomingBranch === 1) || (side === 'right' && incomingBranch === 2)) {
-      player.stunUntil = now + 2000; // Stun 2 detik
-      io.to(code).emit('playerStunned', { team, stunUntil: player.stunUntil });
+      player.stunUntil = now + 2000;
       io.to(code).emit('updateState', sanitizeRoom(room));
       return;
     }
 
-    // Tebang berhasil
     player.tree.shift();
     if (player.tree.length < 20) {
       player.tree.push(...generateTree(50).slice(2));
     }
     player.score += 1;
 
-    // Cek target 50 tebangan
     if (player.score >= 50) {
       endRound(code, team);
     } else {
@@ -152,10 +191,7 @@ function startRound(code) {
   room.interval = setInterval(() => {
     room.timer -= 1;
     if (room.timer <= 0) {
-      // Tie-breaker waktu habis
-      const bScore = room.players.blue.score;
-      const rScore = room.players.red.score;
-      const roundWinner = bScore >= rScore ? 'blue' : 'red';
+      const roundWinner = room.players.blue.score >= room.players.red.score ? 'blue' : 'red';
       endRound(code, roundWinner);
     } else {
       io.to(code).emit('timerTick', room.timer);
@@ -163,16 +199,21 @@ function startRound(code) {
   }, 1000);
 }
 
-function endRound(code, roundWinner) {
+async function endRound(code, roundWinner) {
   const room = rooms[code];
   if (!room || room.status !== 'playing') return;
   clearInterval(room.interval);
 
   room.players[roundWinner].wins += 1;
 
-  // Cek pemenang BO3 (2 kemenangan)
   if (room.players[roundWinner].wins >= 2) {
     room.status = 'finished';
+    const loser = roundWinner === 'blue' ? 'red' : 'blue';
+
+    // Update jumlah menang & kalah ke DynamoDB
+    await updateStats(room.players[roundWinner].deviceId, 'wins');
+    await updateStats(room.players[loser].deviceId, 'losses');
+
     io.to(code).emit('matchEnded', { winner: roundWinner, room: sanitizeRoom(room) });
   } else {
     room.status = 'break';
@@ -183,6 +224,20 @@ function endRound(code, roundWinner) {
         startRound(code);
       }
     }, 3500);
+  }
+}
+
+async function updateStats(deviceId, field) {
+  if (!deviceId) return;
+  try {
+    await docClient.send(new UpdateCommand({
+      TableName: TABLE_NAME,
+      Key: { deviceId },
+      UpdateExpression: `SET ${field} = if_not_exists(${field}, :zero) + :inc`,
+      ExpressionAttributeValues: { ':inc': 1, ':zero': 0 }
+    }));
+  } catch (err) {
+    console.error('Gagal update statistik DynamoDB:', err);
   }
 }
 
@@ -200,4 +255,4 @@ function sanitizeRoom(room) {
 }
 
 const PORT = 3000;
-server.listen(PORT, () => console.log(`Server Woodchop berjalan di port ${PORT}`));
+server.listen(PORT, () => console.log(`Server Woodchop + DynamoDB berjalan di port ${PORT}`));
